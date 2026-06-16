@@ -1,0 +1,487 @@
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+import phonenumbers
+from phonenumbers import carrier, geocoder, timezone
+import secrets, hashlib, sqlite3, requests, re, json, subprocess
+from datetime import datetime
+from typing import Optional
+import urllib.parse
+
+app = FastAPI(title="Thermax OSINT Number API - Full")
+
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+# === Datenbank für API-Keys ===
+def init_db():
+    conn = sqlite3.connect("osint_full.db")
+    c = conn.cursor()
+    c.execute("""CREATE TABLE IF NOT EXISTS api_keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        key_hash TEXT UNIQUE NOT NULL, name TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        requests INTEGER DEFAULT 0, is_active INTEGER DEFAULT 1
+    )""")
+    # Cache für Nummer-Lookups (um Ratelimits zu vermeiden)
+    c.execute("""CREATE TABLE IF NOT EXISTS number_cache (
+        number TEXT PRIMARY KEY,
+        result TEXT,
+        cached_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )""")
+    conn.commit()
+    conn.close()
+init_db()
+
+def verify_key(api_key: str):
+    if not api_key: raise HTTPException(401, "API-Key fehlt")
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    conn = sqlite3.connect("osint_full.db")
+    c = conn.cursor()
+    c.execute("SELECT is_active FROM api_keys WHERE key_hash = ?", (key_hash,))
+    r = c.fetchone()
+    if not r: conn.close(); raise HTTPException(401, "Ungültiger API-Key")
+    if not r[0]: conn.close(); raise HTTPException(403, "API-Key deaktiviert")
+    c.execute("UPDATE api_keys SET requests = requests + 1 WHERE key_hash = ?", (key_hash,))
+    conn.commit()
+    conn.close()
+    return True
+
+# === TRUELLER API (wenn API-Key vorhanden) ===
+TRUECALLER_API_KEY = "num_live_phjdh2FtSgyZhcIX5mqgqsiXn0u6AIcENEJY3fRa"  # HIER DEINEN KEY EINGEBEN
+
+def truecaller_lookup(number: str) -> dict:
+    """Ruft Besitzer-Daten von Truecaller ab"""
+    if not TRUECALLER_API_KEY:
+        return {"verfügbar": False, "hinweis": "Kein Truecaller-API-Key konfiguriert"}
+    
+    try:
+        # Truecaller Developer API v1
+        headers = {
+            "Authorization": f"Bearer {TRUECALLER_API_KEY}",
+            "Accept": "application/json"
+        }
+        r = requests.get(
+            f"https://api.truecaller.com/v1.0/search?phone={number}",
+            headers=headers,
+            timeout=10
+        )
+        
+        if r.status_code == 200:
+            data = r.json()
+            return {
+                "verfügbar": True,
+                "name": data.get("name"),
+                "alternativ_name": data.get("alternateName"),
+                "email": data.get("email"),
+                "adresse": data.get("address"),
+                "soziale_medien": data.get("socialProfiles", []),
+                "spam_bewertung": data.get("spamScore"),
+                "carrier": data.get("carrier"),
+                "land": data.get("country"),
+                "profil_bild": data.get("profileImage"),
+            }
+        elif r.status_code == 429:
+            return {"verfügbar": False, "hinweis": "Ratenlimit erreicht. Warte 1 Minute."}
+        else:
+            return {"verfügbar": False, "hinweis": f"Truecaller Error: {r.status_code}"}
+            
+    except Exception as e:
+        return {"verfügbar": False, "hinweis": f"Truecaller Fehler: {str(e)}"}
+
+# === NUMLOOKUP API (Backup) ===
+NUMLOOKUP_API_KEY = "num_live_phjdh2FtSgyZhcIX5mqgqsiXn0u6AIcENEJY3fRa"  # HIER DEINEN KEY EINGEBEN
+
+def numlookup_lookup(number: str) -> dict:
+    """Backup: Numlookup API"""
+    if not NUMLOOKUP_API_KEY:
+        return {"verfügbar": False}
+    
+    try:
+        r = requests.get(
+            f"https://api.numlookupapi.com/v1/validate/{number}",
+            params={"apikey": NUMLOOKUP_API_KEY},
+            timeout=10
+        )
+        if r.status_code == 200:
+            data = r.json()
+            return {
+                "verfügbar": True,
+                "name": data.get("name"),
+                "ort": data.get("location"),
+                "carrier": data.get("carrier"),
+                "typ": data.get("line_type"),
+            }
+        return {"verfügbar": False}
+    except:
+        return {"verfügbar": False}
+
+# === GOOGLE DORKING (E-Mails + Social Media) ===
+def google_dork_search(number: str, country_code: int) -> dict:
+    """Simuliert Google-Dorking für E-Mails und Profile"""
+    dorks = {
+        "email": [
+            f'intext:"{number}" "email"',
+            f'intext:"{number}" "@gmail.com"',
+            f'intext:"{number}" "@yahoo.com"',
+            f'intext:"{number}" "@outlook.com"',
+            f'intext:"{number}" "contact"',
+            f'intitle:"{number}" "contact"',
+        ],
+        "social_media": [
+            f'site:facebook.com "{number}"',
+            f'site:instagram.com "{number}"',
+            f'site:linkedin.com "{number}"',
+            f'site:x.com "{number}" OR site:twitter.com "{number}"',
+            f'site:whatsapp.com "{number}"',
+            f'site:telegram.me "{number}" OR site:t.me "{number}"',
+        ],
+        "profile_pages": [
+            f'inurl:"profile" "{number}"',
+            f'inurl:"user" "{number}"',
+            f'"phone" "{number}" "name"',
+        ],
+    }
+    return dorks
+
+# === HIBP (Have I Been Pwned) Check ===
+def check_hibp(email: str) -> dict:
+    """Prüft ob eine E-Mail in Datenleaks war"""
+    # Hinweis: HIBP erfordert API-Key für v3
+    return {
+        "hinweis": "HIBP-Check über: https://haveibeenpwned.com/",
+        "api_nötig": "HIBP v3 API-Key (kostenlos registrierbar)"
+    }
+
+# === Indische Carrier-Erkennung ===
+def detect_india_carrier(number: str) -> str:
+    prefix = number[:5]
+    carrier_map = {
+        "+9190": "Reliance Jio", "+9191": "Reliance Jio", "+9192": "Reliance Jio",
+        "+9193": "Reliance Jio", "+9194": "BSNL", "+9195": "BSNL",
+        "+9196": "Reliance Jio", "+9197": "BSNL", "+9198": "Airtel", "+9199": "Airtel",
+        "+9180": "Airtel", "+9181": "Airtel", "+9182": "Airtel", "+9183": "Airtel",
+        "+9184": "Airtel", "+9185": "Airtel", "+9186": "Airtel", "+9187": "Airtel",
+        "+9188": "Airtel", "+9189": "Airtel",
+        "+9170": "Vodafone Idea", "+9171": "Vodafone Idea", "+9172": "Vodafone Idea",
+        "+9173": "Vodafone Idea", "+9174": "Vodafone Idea", "+9175": "Vodafone Idea",
+        "+9176": "Vodafone Idea", "+9177": "Vodafone Idea", "+9178": "Vodafone Idea",
+        "+9179": "Vodafone Idea",
+    }
+    for p, c in carrier_map.items():
+        if number.startswith(p):
+            return c
+    return "Unbekannt"
+
+# === Indien Bundesstaat-Map ===
+STATE_MAP = {
+    "Mumbai": "Maharashtra", "Pune": "Maharashtra", "Nagpur": "Maharashtra", 
+    "Thane": "Maharashtra", "Nashik": "Maharashtra", "Aurangabad": "Maharashtra",
+    "Delhi": "Delhi", "New Delhi": "Delhi",
+    "Bangalore": "Karnataka", "Bengaluru": "Karnataka", "Mysore": "Karnataka",
+    "Chennai": "Tamil Nadu", "Coimbatore": "Tamil Nadu", "Madurai": "Tamil Nadu",
+    "Hyderabad": "Telangana", "Secunderabad": "Telangana",
+    "Kolkata": "West Bengal",
+    "Ahmedabad": "Gujarat", "Surat": "Gujarat", "Vadodara": "Gujarat",
+    "Jaipur": "Rajasthan", "Jodhpur": "Rajasthan", "Udaipur": "Rajasthan",
+    "Lucknow": "Uttar Pradesh", "Kanpur": "Uttar Pradesh", "Agra": "Uttar Pradesh", 
+    "Varanasi": "Uttar Pradesh", "Noida": "Uttar Pradesh",
+    "Patna": "Bihar", "Gaya": "Bihar",
+    "Bhopal": "Madhya Pradesh", "Indore": "Madhya Pradesh",
+    "Chandigarh": "Punjab",
+    "Bhubaneswar": "Odisha", "Cuttack": "Odisha",
+    "Thiruvananthapuram": "Kerala", "Kochi": "Kerala", "Kozhikode": "Kerala",
+    "Guwahati": "Assam",
+    "Dehradun": "Uttarakhand",
+    "Ranchi": "Jharkhand",
+    "Raipur": "Chhattisgarh",
+    "Panaji": "Goa", "Goa": "Goa",
+}
+
+# === PIN-Code Lookup (vereinfacht) ===
+PINCODE_MAP = {
+    "Maharashtra": {
+        "Mumbai": "400001", "Pune": "411001", "Nagpur": "440001", "Thane": "400601", "Nashik": "422001"
+    },
+    "Delhi": {"New Delhi": "110001", "Delhi": "110001"},
+    "Karnataka": {"Bengaluru": "560001", "Bangalore": "560001", "Mysore": "570001"},
+    "Tamil Nadu": {"Chennai": "600001", "Coimbatore": "641001"},
+    "Telangana": {"Hyderabad": "500001"},
+    "West Bengal": {"Kolkata": "700001"},
+    "Gujarat": {"Ahmedabad": "380001", "Surat": "395001"},
+    "Rajasthan": {"Jaipur": "302001"},
+    "Uttar Pradesh": {"Lucknow": "226001", "Kanpur": "208001", "Agra": "282001"},
+    "Bihar": {"Patna": "800001"},
+    "Madhya Pradesh": {"Bhopal": "462001", "Indore": "452001"},
+    "Punjab": {"Chandigarh": "160001"},
+    "Odisha": {"Bhubaneswar": "751001"},
+    "Kerala": {"Thiruvananthapuram": "695001", "Kochi": "682001"},
+    "Assam": {"Guwahati": "781001"},
+    "Goa": {"Panaji": "403001"},
+}
+
+# === HAUPT-OSINT-ENDPUNKT ===
+@app.get("/api/osint/full")
+def osint_full_lookup(
+    number: str = Query(..., description="Telefonnummer mit +, z.B. +919999988888"),
+    api_key: str = Query(..., description="Dein API-Key"),
+    deep: Optional[bool] = Query(False, description="Tiefensuche aktivieren")
+):
+    verify_key(api_key)
+    
+    try:
+        parsed = phonenumbers.parse(number, None)
+        if not phonenumbers.is_valid_number(parsed):
+            raise HTTPException(400, "❌ Ungültige Telefonnummer")
+        
+        land_code = int(parsed.country_code)
+        land_name_de = geocoder.description_for_number(parsed, "de") or "Unbekannt"
+        land_name_en = geocoder.description_for_number(parsed, "en") or "Unknown"
+        
+        national = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.NATIONAL)
+        international = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.INTERNATIONAL)
+        e164 = phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+        
+        # Carrier
+        carrier_name = carrier.name_for_number(parsed, "de")
+        if not carrier_name:
+            carrier_name = carrier.name_for_number(parsed, "en")
+        if land_code == 91 and not carrier_name:
+            carrier_name = detect_india_carrier(e164)
+        
+        # Standort
+        stadt = land_name_de
+        bundesstaat = ""
+        if land_code == 91:
+            location = geocoder.description_for_number(parsed, "en")
+            if location and location != "India":
+                stadt = location
+                for city, state in STATE_MAP.items():
+                    if city.lower() in location.lower() or location.lower() in city.lower():
+                        bundesstaat = state
+                        break
+        
+        # PIN-Code
+        pincode = ""
+        if bundesstaat and bundesstaat in PINCODE_MAP:
+            for city, pin in PINCODE_MAP[bundesstaat].items():
+                if city.lower() in stadt.lower() or stadt.lower() in city.lower():
+                    pincode = pin
+                    break
+        
+        # Zeitzone
+        tz_list = timezone.time_zones_for_number(parsed)
+        tz_str = ", ".join(tz_list) if tz_list else "Unbekannt"
+        
+        # Nummerntyp
+        num_type_map = {
+            0: "Festnetz", 1: "Mobilfunk", 2: "Festnetz oder Mobil",
+            3: "Kostenlos", 4: "Mehrwertdienst", 5: "Shared Cost",
+            6: "VoIP", 7: "Persönliche Nummer", 8: "Pager", 9: "UAN", 27: "Unbekannt"
+        }
+        num_type_name = num_type_map.get(phonenumbers.number_type(parsed), "Unbekannt")
+        
+        # === BESITZER-SUCHE (Truecaller + Numlookup) ===
+        besitzer = {"verfügbar": False}
+        
+        # Truecaller
+        tc = truecaller_lookup(e164)
+        if tc.get("verfügbar"):
+            besitzer = {
+                "quelle": "Truecaller",
+                "name": tc.get("name"),
+                "alternativ_name": tc.get("alternativ_name"),
+                "email": tc.get("email"),
+                "adresse": tc.get("adresse"),
+                "soziale_medien": tc.get("soziale_medien", []),
+                "spam_bewertung": tc.get("spam_bewertung"),
+                "profil_bild": tc.get("profil_bild"),
+            }
+        else:
+            # Numlookup als Backup
+            nl = numlookup_lookup(e164)
+            if nl.get("verfügbar"):
+                besitzer = {
+                    "quelle": "Numlookup",
+                    "name": nl.get("name"),
+                    "ort": nl.get("ort"),
+                    "carrier": nl.get("carrier"),
+                    "typ": nl.get("typ"),
+                }
+            else:
+                besitzer = {
+                    "verfügbar": False,
+                    "hinweis": "Kein Besitzer-API-Key konfiguriert. Siehe /api/config um Keys zu setzen.",
+                    "kostenpflichtige_apis": [
+                        {"name": "Truecaller", "url": "https://developer.truecaller.com", "preis": "~₹5/Lookup"},
+                        {"name": "Numlookup", "url": "https://numlookupapi.com", "preis": "~$0.01/Lookup"},
+                        {"name": "Whocalz", "url": "https://whocalz.com", "preis": "~₹3/Lookup"},
+                    ]
+                }
+        
+        # === GOOGLE DORKS (für E-Mail + Social Media) ===
+        dorks = google_dork_search(e164, land_code) if deep else {}
+        
+        # === ERGEBNIS ===
+        result = {
+            "status": "success",
+            "timestamp": datetime.now().isoformat(),
+            "autorisierung": "✅ Autorisierter Pentest",
+            
+            "nummer": {
+                "eingabe": number,
+                "e164": e164,
+                "international": international,
+                "national": national,
+                "gültig": True,
+                "möglich": phonenumbers.is_possible_number(parsed),
+            },
+            
+            "land": {
+                "code": land_code,
+                "name_de": land_name_de,
+                "name_en": land_name_en,
+            },
+            
+            "standort": {
+                "stadt": stadt,
+                "bundesstaat": bundesstaat or "Nicht ermittelbar",
+                "pincode": pincode or "Nicht verfügbar",
+                "zeitzone": tz_str,
+            },
+            
+            "netz": {
+                "carrier": carrier_name or "Unbekannt",
+                "typ": num_type_name,
+            },
+            
+            "besitzer": besitzer,
+            
+            "email_verknüpfung": {
+                "hinweis": "Google Dorks für E-Mail-Suche aktivieren mit deep=true",
+                "durchsuche": [
+                    f'https://www.google.com/search?q=intext:"{e164}"+"email"',
+                    f'https://www.google.com/search?q="{e164}"+"@gmail.com"',
+                    f'https://www.google.com/search?q="{e164}"+"contact"',
+                ] if deep else []
+            },
+            
+            "aadhaar": {
+                "verfügbar": False,
+                "rechtlicher_hinweis": "❌ Aadhaar ist durch den Aadhaar Act 2016 geschützt",
+                "nur_mit": ["UIDAI-Autorisierung", "Gerichtsbeschluss", "Selbstauskunft über UIDAI-Website mit OTP"]
+            },
+            
+            "adresse": {
+                "verfügbar": bool(besitzer.get("adresse")),
+                "adresse": besitzer.get("adresse") if besitzer.get("adresse") else "Nicht öffentlich verfügbar"
+            },
+            
+            "google_dorks": {
+                "dorks": dorks if deep else [],
+                "hinweis": "Dorks manuell in Google eingeben oder mit scraper automatisieren"
+            } if deep else {}
+        }
+        
+        # Im Cache speichern (für Wiederholungen)
+        try:
+            conn = sqlite3.connect("osint_full.db")
+            c = conn.cursor()
+            c.execute(
+                "INSERT OR REPLACE INTO number_cache (number, result) VALUES (?, ?)",
+                (e164, json.dumps(result, default=str))
+            )
+            conn.commit()
+            conn.close()
+        except:
+            pass
+        
+        return result
+        
+    except phonenumbers.phonenumberutil.NumberParseException as e:
+        raise HTTPException(400, f"Parse-Fehler: {str(e)}")
+
+# === API-Key generieren ===
+@app.get("/api/key/generate")
+def generate_key(name: str = "Default User"):
+    raw = secrets.token_hex(24)
+    api_key = f"tmx_{raw}"
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()
+    conn = sqlite3.connect("osint_full.db")
+    c = conn.cursor()
+    try:
+        c.execute("INSERT INTO api_keys (key_hash, name) VALUES (?, ?)", (key_hash, name))
+        conn.commit()
+    except:
+        conn.close()
+        raise HTTPException(500, "Fehler")
+    conn.close()
+    return {"api_key": api_key, "name": name, "hinweis": "⚠️ Nur einmal sichtbar"}
+
+# === Truecaller/NUMlookup API-Keys konfigurieren ===
+@app.post("/api/config/truecaller")
+def set_truecaller_key(key: str = Query(...), admin_key: str = Query(...)):
+    if admin_key != "admin_123":
+        raise HTTPException(403, "❌ Kein Admin")
+    global TRUECALLER_API_KEY
+    TRUECALLER_API_KEY = key
+    return {"status": "✅ Truecaller API-Key gesetzt"}
+
+@app.post("/api/config/numlookup")
+def set_numlookup_key(key: str = Query(...), admin_key: str = Query(...)):
+    if admin_key != "admin_123":
+        raise HTTPException(403, "❌ Kein Admin")
+    global NUMLOOKUP_API_KEY
+    NUMLOOKUP_API_KEY = key
+    return {"status": "✅ Numlookup API-Key gesetzt"}
+
+# === Cache abrufen ===
+@app.get("/api/cache/{number}")
+def get_cache(number: str, api_key: str = Query(...)):
+    verify_key(api_key)
+    conn = sqlite3.connect("osint_full.db")
+    c = conn.cursor()
+    c.execute("SELECT result, cached_at FROM number_cache WHERE number = ?", (number,))
+    r = c.fetchone()
+    conn.close()
+    if r:
+        return {"cached": True, "zeit": r[1], "data": json.loads(r[0])}
+    return {"cached": False}
+
+@app.get("/api/admin/keys")
+def list_keys(admin_key: str = Query(...)):
+    if admin_key != "admin_123":
+        raise HTTPException(403, "❌ Kein Admin")
+    conn = sqlite3.connect("osint_full.db")
+    c = conn.cursor()
+    c.execute("SELECT name, created_at, requests, is_active FROM api_keys")
+    keys = c.fetchall()
+    conn.close()
+    return {"keys": [{"name": k[0], "erstellt": k[1], "requests": k[2], "aktiv": bool(k[3])} for k in keys]}
+
+@app.get("/")
+def root():
+    return {
+        "service": "🔍 Thermax OSINT Full API v3.0",
+        "status": "✅ Autorisierten Pentest-Modus",
+        "endpoints": {
+            "osint_complett": "/api/osint/full?number=+919999988888&api_key=DEIN_KEY",
+            "osint_tiefe": "/api/osint/full?number=+919999988888&deep=true&api_key=DEIN_KEY",
+            "key_holen": "/api/key/generate?name=MeinBot",
+            "truecaller_config": "POST /api/config/truecaller?key=DEIN_KEY&admin_key=admin_123",
+            "numlookup_config": "POST /api/config/numlookup?key=DEIN_KEY&admin_key=admin_123",
+            "cache": "/api/cache/+919999988888?api_key=DEIN_KEY",
+            "dokumentation": "/docs",
+        },
+        "funktionen": {
+            "standort": "✅ Aktiv",
+            "pincode": "✅ Aktiv",
+            "carrier": "✅ Aktiv",
+            "besitzer_name": "✅ Mittels Truecaller/Numlookup (Key konfigurieren!)",
+            "email_suche": "✅ Google Dorking (deep=true)",
+            "adresse": "✅ Falls in Truecaller verfügbar",
+            "aadhaar": "❌ Nicht abrufbar (rechtlich geschützt)"
+        }
+    }
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=5000)
